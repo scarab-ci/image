@@ -1,8 +1,9 @@
-//! `libs/build.yaml`, the build library, as Run creation reads it through
+//! `build.yaml`, the build library, as Run creation reads it through
 //! the compiler: one build Step per value of `platforms` (issue #218 made the
 //! builds a matrix), one credentialed push Step, which Step holds the
 //! credential, which workspaces reach it, and what its env renders to at
-//! launch. The scripts' behaviour is run in `scarab-executor-k8s`'s tests.
+//! launch. The scripts' behaviour is run in
+//! build_step.rs and push_step.rs.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +13,7 @@ use scarab_pipeline::{
 };
 use sha2::{Digest, Sha256};
 
-const BUILD: &str = include_str!("../../../libs/build.yaml");
+const BUILD: &str = include_str!("../build.yaml");
 
 const AMD64: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const ARM64: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
@@ -20,10 +21,10 @@ const ARM64: &str = "sha256:2222222222222222222222222222222222222222222222222222
 fn libraries() -> Libraries {
     Libraries {
         installed: BTreeMap::from([(
-            "thulasi-ram::scarab-ci::build".to_string(),
+            "scarab-ci::image::build".to_string(),
             InstalledLibrary {
                 content: BUILD.to_string(),
-                source: "github.com/thulasi-ram/scarab-ci//libs/build.yaml@1111111111111111111111111111111111111111".to_string(),
+                source: "github.com/scarab-ci/image//build.yaml@1111111111111111111111111111111111111111".to_string(),
             },
         )]),
         ..Default::default()
@@ -53,9 +54,7 @@ fn invoke(with: &str) -> PipelineIr {
 /// A Pipeline of the one invoke `x`, with `more` (indented lines) before
 /// its `with:`.
 fn invoke_yaml(more: &str, with: &str) -> String {
-    format!(
-        "steps:\n  - id: x\n    invoke: lib:thulasi-ram::scarab-ci::build\n{more}    with: {with}\n"
-    )
+    format!("steps:\n  - id: x\n    invoke: lib:scarab-ci::image::build\n{more}    with: {with}\n")
 }
 
 /// Two platforms, pushed.
@@ -165,7 +164,7 @@ fn build_instances_differ_only_by_platform() {
 /// token, and no input reaches any command.
 #[test]
 fn only_the_push_step_holds_registry_auth() {
-    check_installed_library("thulasi-ram::scarab-ci::build", BUILD, &BTreeMap::new())
+    check_installed_library("scarab-ci::image::build", BUILD, &BTreeMap::new())
         .expect("libs/build.yaml installs");
     for (with, builds) in [
         (ONE, vec![NATIVE]),
@@ -244,7 +243,7 @@ steps:
     needs: [checkout]
     results: [tag]
   - id: x
-    invoke: lib:thulasi-ram::scarab-ci::build
+    invoke: lib:scarab-ci::image::build
     needs: [checkout, meta]
     with:
       image: "registry.example/app:${{{{ outputs.meta.tag.value }}}}"
@@ -539,7 +538,7 @@ fn coordinate_keys_place_each_build_instance() {
         r#"
 steps:
   - id: x
-    invoke: lib:thulasi-ram::scarab-ci::build
+    invoke: lib:scarab-ci::image::build
     placement_profiles:
       "build[arch=linux/amd64]": [amd64]
       "build[arch=linux/arm64]": [arm64]
@@ -570,7 +569,7 @@ fn old_arch_keys_are_refused_naming_the_coordinate() {
         r#"
 steps:
   - id: x
-    invoke: lib:thulasi-ram::scarab-ci::build
+    invoke: lib:scarab-ci::image::build
     placement_profiles: { amd64: [amd64], arm64: [arm64], push: [ecr-push] }
     with: { image: "registry.example/app:1", platforms: "linux/amd64,linux/arm64", push: "true" }
 "#,
@@ -582,7 +581,7 @@ steps:
     for arch in ["amd64", "arm64"] {
         let want = format!(
             "step `x`: `placement_profiles` names step `{arch}`, which library \
-             `lib:thulasi-ram::scarab-ci::build` does not have; to place one \
+             `lib:scarab-ci::image::build` does not have; to place one \
              instance of a matrix Step, write its coordinate: `build[arch=linux/{arch}]`"
         );
         assert!(errs.iter().any(|e| e == &want), "{want}\n{errs:?}");
@@ -598,7 +597,7 @@ fn compiled_ir_has_plain_lists_only() {
         r#"
 steps:
   - id: x
-    invoke: lib:thulasi-ram::scarab-ci::build
+    invoke: lib:scarab-ci::image::build
     placement_profiles:
       "build[arch=linux/amd64]": [amd64]
       build: [other]
@@ -673,9 +672,9 @@ fn the_with_shapes_callers_use_still_compile() {
     );
     assert_eq!(lib.interface.output_names(), ["push"]);
 
-    // The dogfood Pipeline's build invoke: an image with no tag, not pushed.
+    // An image with no tag, not pushed.
     let ir = invoke(
-        r#"{ context: docker/clone, dockerfile: Dockerfile, image: ghcr.io/thulasi-ram/scarab-clone, push: "false" }"#,
+        r#"{ context: app, dockerfile: Dockerfile, image: registry.example/app, push: "false" }"#,
     );
     assert_eq!(build_ids(&ir), [NATIVE]);
     // build.yaml as a pushing caller wrote it, with the cache, and an image
@@ -797,7 +796,7 @@ fn every_placement_form_places_a_native_build() {
         Err(PipelineError::Validation(errs)) => assert!(
             errs.iter().any(|e| e
                 == "step `x`: `placement_profiles` names step `image`, which library \
-                    `lib:thulasi-ram::scarab-ci::build` does not have"),
+                    `lib:scarab-ci::image::build` does not have"),
             "{errs:?}"
         ),
         other => panic!("expected a refusal, got {other:?}"),
@@ -816,7 +815,7 @@ fn an_authored_step_under_the_invoke_prefix_is_refused() {
         r#"
 steps:
   - id: app
-    invoke: lib:thulasi-ram::scarab-ci::build
+    invoke: lib:scarab-ci::image::build
     with: { image: "registry.example/app:1" }
   - id: app/build
     image: alpine
@@ -836,52 +835,11 @@ steps:
         r#"
 steps:
   - id: app
-    invoke: lib:thulasi-ram::scarab-ci::build
+    invoke: lib:scarab-ci::image::build
     with: { image: "registry.example/app:1" }
   - { id: test/unit, image: alpine, command: [echo] }
 "#,
         &libraries(),
     )
     .expect("an id under no invoke's prefix compiles");
-}
-
-/// The repository's own Pipelines compile. ci.yaml stays at the IR version
-/// it had before instance lists and `join`; dogfood.yaml invokes the build
-/// library, whose push Step reads its build instances as a list, so it
-/// compiles at that version, and its build is one `native` instance that
-/// is not pushed.
-#[test]
-fn the_repository_pipelines_compile() {
-    let mut libraries = libraries();
-    libraries.installed.insert(
-        "thulasi-ram::scarab-ci::clone".to_string(),
-        InstalledLibrary {
-            content: include_str!("../../scarab-testkit/fixtures/libraries/clone.yaml").to_string(),
-            source: "github.com/thulasi-ram/scarab-ci//libs/clone.yaml@1111111111111111111111111111111111111111".to_string(),
-        },
-    );
-    libraries.files.insert(
-        ".scarab/lib/notify.yaml".to_string(),
-        include_str!("../../../.scarab/lib/notify.yaml").to_string(),
-    );
-    let compile = |name: &str, yaml: &str| {
-        compile_with_libraries(yaml, &libraries)
-            .unwrap_or_else(|e| panic!("{name} compiles: {e:?}"))
-    };
-    let ci = compile("ci.yaml", include_str!("../../../.scarab/ci.yaml"));
-    assert!(
-        ci.ir_version < scarab_pipeline::IR_VERSION_INSTANCES,
-        "ci.yaml: version {}",
-        ci.ir_version
-    );
-    let dogfood = compile(
-        "dogfood.yaml",
-        include_str!("../../../.scarab/dogfood.yaml"),
-    );
-    assert_eq!(dogfood.ir_version, scarab_pipeline::IR_VERSION_INSTANCES);
-    let build = step(&dogfood, "build/build[arch=native]");
-    let env = launch(build, serde_json::json!({})).unwrap();
-    assert_eq!(get(&env, "SCARAB_BUILD_PUSH"), "false");
-    assert_eq!(get(&env, "SCARAB_BUILD_PLATFORM"), "native");
-    assert!(step(&dogfood, "build/push").registry_auth);
 }

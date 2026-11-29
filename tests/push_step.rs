@@ -1,4 +1,4 @@
-//! The push Step of `libs/build.yaml` (`<invoke>/push`), as the compiler
+//! The push Step of `build.yaml` (`<invoke>/push`), as the compiler
 //! hands it to the executor, run with the host's `/bin/sh` against a stub
 //! `crane` on `PATH` that records each call. The Step holds the registry
 //! credential, so what it refuses matters: a layout in the workspace that is
@@ -10,11 +10,13 @@
 //! pushed as one image and tagged; two or more are joined under an index.
 
 #![cfg(unix)]
+// The harnesses return runner closures and tables of named cases.
+#![allow(clippy::type_complexity)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const BUILD: &str = include_str!("../../../libs/build.yaml");
+const BUILD: &str = include_str!("../build.yaml");
 /// The index digest the stub prints unless a case sets `CRANE_DIGEST`.
 const PUSHED: &str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 /// A `given` value that removes the variable instead of setting it.
@@ -52,7 +54,7 @@ const ARM_V6: &str = r#""architecture":"arm","os":"linux","variant":"v6""#;
 /// its layout's directory is named by, computed here rather than copied
 /// from the build script.
 fn key(step: &str) -> String {
-    scarab_storage::sha256_hex(step.as_bytes())[..32].to_string()
+    sha256_hex(step.as_bytes())[..32].to_string()
 }
 
 /// A manifest naming the config `digest` of `size` bytes and no layers.
@@ -111,7 +113,7 @@ fn rewritten_index(digest: &str, size: usize) -> String {
 
 /// Stores `bytes` in the layout `oci` under their digest, and returns it.
 fn put(oci: &Path, bytes: &[u8]) -> String {
-    let hex = scarab_storage::sha256_hex(bytes);
+    let hex = sha256_hex(bytes);
     std::fs::write(oci.join("blobs/sha256").join(&hex), bytes).unwrap();
     format!("sha256:{hex}")
 }
@@ -149,19 +151,19 @@ fn lines(layouts: &[&Layout]) -> String {
         .join("\n")
 }
 
-/// `libs/build.yaml` compiled for one invoke `app` whose `with:` holds
+/// `build.yaml` compiled for one invoke `app` whose `with:` holds
 /// `with` (YAML flow-map members).
 fn compile(with: &str) -> scarab_pipeline::PipelineIr {
     scarab_pipeline::compile_with_libraries(
         &format!(
-            "steps:\n  - id: app\n    invoke: lib:thulasi-ram::scarab-ci::build\n    with: {{ {with} }}\n"
+            "steps:\n  - id: app\n    invoke: lib:scarab-ci::image::build\n    with: {{ {with} }}\n"
         ),
         &scarab_pipeline::Libraries {
             installed: std::collections::BTreeMap::from([(
-                "thulasi-ram::scarab-ci::build".to_string(),
+                "scarab-ci::image::build".to_string(),
                 scarab_pipeline::InstalledLibrary {
                     content: BUILD.to_string(),
-                    source: "github.com/thulasi-ram/scarab-ci//libs/build.yaml@1".into(),
+                    source: "github.com/scarab-ci/image//build.yaml@1".into(),
                 },
             )]),
             ..Default::default()
@@ -1002,7 +1004,7 @@ fn one_image_pushes_a_config_whose_platform_cannot_be_read() {
         // refused for one image too.
         let h = Harness::new();
         let l = h.layout_with("app/build[arch=native]", &config, &manifest_naming);
-        let c = scarab_storage::sha256_hex(config.as_bytes());
+        let c = sha256_hex(config.as_bytes());
         std::fs::write(l.blob(&format!("sha256:{c}")), "{}").unwrap();
         let ran = h.ran(&[("SCARAB_PUSH_LAYOUTS", &l.line())]);
         assert_eq!(ran.code, Some(2), "{config}: {}", ran.stderr);
@@ -1233,7 +1235,7 @@ fn the_step_refuses_a_manifest_or_config_crane_would_read_differently() {
 #[test]
 fn an_index_json_crane_would_read_differently_is_refused() {
     let h = Harness::new();
-    let other = format!("sha256:{}", scarab_storage::sha256_hex(b"[]"));
+    let other = format!("sha256:{}", sha256_hex(b"[]"));
     for (what, key, why) in [
         (
             "a Digest key",
@@ -1554,7 +1556,7 @@ fn every_layout_check_runs_before_the_first_registry_write() {
                 Some(format!(
                     "{} sha256:{}",
                     l.oci.display(),
-                    scarab_storage::sha256_hex(b"another image")
+                    sha256_hex(b"another image")
                 ))
             }),
         ),
@@ -1593,7 +1595,7 @@ fn every_layout_check_runs_before_the_first_registry_write() {
         (
             "the config blob is missing",
             Box::new(|_: &Harness, l: &Layout| {
-                let config = scarab_storage::sha256_hex(config(ARM64).as_bytes());
+                let config = sha256_hex(config(ARM64).as_bytes());
                 std::fs::remove_file(l.blob(&config)).unwrap();
                 None
             }),
@@ -1601,7 +1603,7 @@ fn every_layout_check_runs_before_the_first_registry_write() {
         (
             "the config does not hash to its name",
             Box::new(|_: &Harness, l: &Layout| {
-                let config = scarab_storage::sha256_hex(config(ARM64).as_bytes());
+                let config = sha256_hex(config(ARM64).as_bytes());
                 std::fs::write(l.blob(&config), crate::config(AMD64)).unwrap();
                 None
             }),
@@ -1678,7 +1680,7 @@ fn every_layout_check_runs_before_the_first_registry_write() {
         (
             "a layer blob is missing",
             Box::new(|h: &Harness, _: &Layout| {
-                let layer = format!("sha256:{}", scarab_storage::sha256_hex(b"layer"));
+                let layer = format!("sha256:{}", sha256_hex(b"layer"));
                 let l = h.layout_with(STEP, &config(ARM64), &|c: &str, n: usize| {
                     manifest_with_layers(c, n, &[(layer.clone(), 5)])
                 });
@@ -1689,7 +1691,7 @@ fn every_layout_check_runs_before_the_first_registry_write() {
             "a layer blob does not hash to its name",
             Box::new(|h: &Harness, _: &Layout| {
                 let l = h.layout_layers(STEP, &config(ARM64), &[b"layer"], &manifest_with_layers);
-                let layer = format!("sha256:{}", scarab_storage::sha256_hex(b"layer"));
+                let layer = format!("sha256:{}", sha256_hex(b"layer"));
                 std::fs::write(l.blob(&layer), b"other").unwrap();
                 Some(l.line())
             }),
@@ -1716,7 +1718,7 @@ fn every_layout_check_runs_before_the_first_registry_write() {
         (
             "the manifest names a subject",
             Box::new(|h: &Harness, _: &Layout| {
-                let subject = format!("sha256:{}", scarab_storage::sha256_hex(b"{}"));
+                let subject = format!("sha256:{}", sha256_hex(b"{}"));
                 let l = h.layout_with(STEP, &config(ARM64), &|c: &str, n: usize| {
                     manifest_naming(c, n).replace(
                         r#","layers":[]"#,
@@ -2308,4 +2310,13 @@ fn push_false_and_fork_exit_before_the_results_check() {
         );
         assert!(h.build_dir_kept(), "{given:?}");
     }
+}
+
+/// The lower-case hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
