@@ -1,0 +1,21 @@
+[package]
+name = "scarab-image-tests"
+edition = "2021"
+version = "0.0.0"
+license = "AGPL-3.0-only"
+publish = false
+
+# The tests of build.yaml: how Scarab's compiler reads it (compile.rs), and
+# its build and push Steps' scripts run with the host's `sh` against stubs
+# of buildctl, uname and crane (build_step.rs, push_step.rs). No container,
+# no cluster, no network.
+#
+# `scarab-pipeline` is Scarab's compiler, the one a server runs at Run
+# creation, pinned to a Scarab commit whose compiler reads this build.yaml.
+
+[dev-dependencies]
+scarab-pipeline = { git = "https://github.com/thulasi-ram/scarab-ci", tag = "v0.9.0" }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3"
