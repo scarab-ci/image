@@ -622,6 +622,24 @@ fn push_false_pushes_nothing_and_leaves_the_workspace() {
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
     assert!(ran.calls.is_empty(), "crane ran: {:?}", ran.calls);
     assert!(h.build_dir_kept());
+    // `push` is read before SCARAB_FORK_PR: Scarab sets that for a Run with
+    // no registry credential to use too, so a Run that never asked to push
+    // is told push is false, not that it is a fork's.
+    for fork in ["true", "", UNSET] {
+        let ran = h.ran(&[
+            ("SCARAB_FORK_PR", fork),
+            ("SCARAB_PUSH", "false"),
+            ("SCARAB_PUSH_LAYOUTS", &l.line()),
+        ]);
+        assert_eq!(ran.code, Some(0), "{fork:?}: {}", ran.stderr);
+        assert_eq!(
+            ran.stdout.trim_end(),
+            "scarab: push is false; nothing is pushed",
+            "{fork:?}"
+        );
+        assert!(ran.calls.is_empty(), "{fork:?}: crane ran: {:?}", ran.calls);
+        assert!(h.result().is_none());
+    }
 }
 
 /// `push` is `true` or `false`; anything else exits 2 before crane runs.
@@ -2142,27 +2160,29 @@ fn extra_tags_are_written_once() {
     assert_eq!(tags(&ran), [format!("tag {REPO}@{PUSHED} latest")]);
 }
 
-/// A fork pull request's Run (SCARAB_FORK_PR `true`, empty, or unset) exits
-/// 0 before it reads any input: garbage in `layouts`, no target and a bad
-/// `push` are not refused, nothing is pushed, and the workspace is not
-/// touched.
+/// A fork pull request's Run, or one that may not use the registry
+/// credential (SCARAB_FORK_PR `true`, empty, or unset), exits 0 before it
+/// reads any input but `push`: garbage in `layouts`, no target and a `push`
+/// other than `false` are not refused, nothing is pushed, and the workspace
+/// is not touched.
 #[test]
 fn a_fork_reads_no_input() {
     let h = Harness::new();
     let l = h.layout("app/build[arch=native]", AMD64);
-    for fork in ["true", "", UNSET] {
+    for (fork, push) in [("true", "maybe"), ("", "true"), (UNSET, "maybe")] {
         let ran = h.ran(&[
             ("SCARAB_FORK_PR", fork),
-            ("SCARAB_PUSH", "maybe"),
+            ("SCARAB_PUSH", push),
             ("SCARAB_PUSH_LAYOUTS", "../../etc oops"),
             ("SCARAB_PUSH_IMAGE", ""),
             ("SCARAB_PUSH_ARCH_TAGS", "maybe"),
         ]);
         assert_eq!(ran.code, Some(0), "{fork:?}: {}", ran.stderr);
-        assert!(
-            ran.stdout.starts_with("scarab: not pushed"),
-            "{fork:?}: {}",
-            ran.stdout
+        assert_eq!(
+            ran.stdout.trim_end(),
+            "scarab: not pushed: this is a fork pull request's Run, or a Run that may not use the \
+             registry credential",
+            "{fork:?}"
         );
         assert!(ran.calls.is_empty(), "{fork:?}: crane ran: {:?}", ran.calls);
         assert!(h.result().is_none());
