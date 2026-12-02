@@ -888,6 +888,28 @@ fn fork_with_platform() {
     assert_eq!((out.status.code(), reached), (Some(2), false));
 }
 
+/// A fork's build, or one that may not use the registry credential, says
+/// why it is not pushed only when `push` is true. With `push: false` it
+/// says nothing about a fork: Scarab sets SCARAB_FORK_PR for a Run with no
+/// registry credential to use too, so the message would name the wrong
+/// cause.
+#[test]
+fn a_fork_build_names_its_cause_only_when_asked_to_push() {
+    let (_tmp, run) = build_script_harness(false);
+    let said = "scarab: not pushed: this is a fork pull request's Run, or a Run that may not \
+                use the registry credential";
+    for fork in ["true", ""] {
+        let (out, reached) = run(&[("SCARAB_FORK_PR", fork), ("SCARAB_BUILD_PUSH", "true")]);
+        assert_eq!((out.status.code(), reached), (Some(0), true), "{fork:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.lines().any(|l| l == said), "{fork:?}: {stderr}");
+        let (out, reached) = run(&[("SCARAB_FORK_PR", fork), ("SCARAB_BUILD_PUSH", "false")]);
+        assert_eq!((out.status.code(), reached), (Some(0), true), "{fork:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("not pushed"), "{fork:?}: {stderr}");
+    }
+}
+
 /// A layout needs the Step id for its path: a push with no SCARAB_STEP
 /// exits 2 before buildctl runs. An image kept in BuildKit needs no
 /// path, and builds.
