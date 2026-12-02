@@ -103,9 +103,13 @@ fn layout_rel(step: &str) -> String {
 }
 
 /// [`build_library_harness`] with the whole process output. The stub
-/// `buildctl-daemonless.sh` copies `STUB_METADATA` (a file) to the path
-/// after `--metadata-file`, or links it there when `STUB_META_LINK` is
-/// set, and exits `STUB_EXIT` (0 by default). With `results`, the
+/// `buildctl-daemonless.sh` writes the `BUILDKITD_FLAGS` it was given
+/// (`unset` when none) to `flags`, copies `STUB_METADATA` (a file) to the
+/// path after `--metadata-file`, or links it there when `STUB_META_LINK` is
+/// set, and exits `STUB_EXIT` (0 by default). `BUILDKITD_FLAGS` is the
+/// library's own value and `SCARAB_BUILDKIT_PROCESS_SANDBOX` is unset
+/// unless a case gives them; the script reads `uid_map` and `mountinfo` in
+/// the temp dir in place of `/proc/self/uid_map` and `/proc/self/mountinfo`. With `results`, the
 /// script's `/scarab/results` is `results/` in the temp dir, so it asks
 /// BuildKit for its metadata and extends it; without, the host has no
 /// `/scarab/results` and no metadata is asked for. `SCARAB_STEP` is
@@ -140,6 +144,7 @@ fn build_script_harness(
         format!(
             r#"#!/bin/sh
 printf '%s\n' "$@" > '{}'
+printf '%s' "${{BUILDKITD_FLAGS-unset}}" > '{}'
 meta=
 while [ $# -gt 0 ]; do
   [ "$1" != --metadata-file ] || meta=$2
@@ -150,7 +155,8 @@ if [ -n "$meta" ] && [ -n "${{STUB_METADATA-}}" ]; then
 fi
 exit "${{STUB_EXIT:-0}}"
 "#,
-            record.display()
+            record.display(),
+            base.join("flags").display()
         ),
     )
     .unwrap();
@@ -175,11 +181,28 @@ exit "${{STUB_EXIT:-0}}"
     );
     let pinned = format!("root={WORKSPACE}\n");
     let buildctl = "/usr/bin/buildctl-daemonless.sh ";
+    let uid_map = "uid_map=/proc/self/uid_map\n";
+    let mountinfo = "mountinfo=/proc/self/mountinfo\n";
     assert!(script.contains(&pinned) && script.contains(buildctl));
     assert!(script.contains("/scarab/results"));
+    assert!(script.contains(uid_map) && script.contains(mountinfo));
     let mut script = script
         .replace(&pinned, &format!("root='{}'\n", ws.display()))
-        .replace(buildctl, &format!("'{}' ", stub.display()));
+        .replace(buildctl, &format!("'{}' ", stub.display()))
+        .replace(
+            uid_map,
+            &format!("uid_map='{}'\n", base.join("uid_map").display()),
+        )
+        .replace(
+            mountinfo,
+            &format!("mountinfo='{}'\n", base.join("mountinfo").display()),
+        );
+    let buildkitd_flags = build_library_step(id)
+        .env
+        .into_iter()
+        .find(|(k, _)| k == "BUILDKITD_FLAGS")
+        .map(|(_, v)| v)
+        .expect("the build Step sets BUILDKITD_FLAGS");
     if results {
         let dir = base.join("results");
         std::fs::create_dir(&dir).unwrap();
@@ -199,9 +222,11 @@ exit "${{STUB_EXIT:-0}}"
             "STUB_EXIT",
             "STUB_UNAME",
             "STUB_UNAME_EXIT",
+            "SCARAB_BUILDKIT_PROCESS_SANDBOX",
         ] {
             cmd.env_remove(name);
         }
+        cmd.env("BUILDKITD_FLAGS", &buildkitd_flags);
         for (name, value) in [
             ("SCARAB_BUILD_IMAGE", "registry.example/app:1"),
             ("SCARAB_BUILD_PUSH", "false"),
@@ -236,6 +261,59 @@ exit "${{STUB_EXIT:-0}}"
         (out, record.exists())
     };
     (tmp, run)
+}
+
+/// git-bug dfa1b5f (Scarab): BuildKit runs with its process sandbox only
+/// when Scarab says it made the Pod for it
+/// (`SCARAB_BUILDKIT_PROCESS_SANDBOX=true`) and the container shows a user
+/// namespace of its own and nothing mounted under `/proc`. Every other case
+/// keeps `--oci-worker-no-process-sandbox`, so this file still builds on a
+/// Scarab that does not set the variable, and on a cluster that dropped the
+/// Pod's fields; when Scarab set it, the Step's log says why.
+#[test]
+fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() {
+    const FLAG: &str = "--oci-worker-no-process-sandbox";
+    const HOST: &str = "         0          0 4294967295\n";
+    const POD: &str = "         0 2147352576      65536\n";
+    const UNMASKED: &str =
+        "22 1 0:21 / /proc rw - proc proc rw\n30 1 0:6 / /sys rw - sysfs sysfs rw\n";
+    const MASKED: &str =
+        "22 1 0:21 / /proc rw - proc proc rw\n23 22 0:5 /null /proc/kcore rw - devtmpfs udev rw\n";
+    let (tmp, run) = build_script_harness(false);
+    let base = tmp.path().canonicalize().unwrap();
+    let write = |name: &str, content: Option<&str>| match content {
+        Some(c) => std::fs::write(base.join(name), c).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(base.join(name));
+        }
+    };
+    for (sandbox, uid_map, mountinfo, want, warns) in [
+        (None, Some(POD), Some(UNMASKED), FLAG, false),
+        (Some("false"), Some(POD), Some(UNMASKED), FLAG, false),
+        (Some("1"), Some(POD), Some(UNMASKED), FLAG, false),
+        (Some("true"), Some(HOST), Some(UNMASKED), FLAG, true),
+        (Some("true"), None, Some(UNMASKED), FLAG, true),
+        (Some("true"), Some(POD), Some(MASKED), FLAG, true),
+        (Some("true"), Some(POD), None, FLAG, true),
+        (Some("true"), Some(POD), Some(UNMASKED), "", false),
+    ] {
+        write("uid_map", uid_map);
+        write("mountinfo", mountinfo);
+        let given: Vec<(&str, &str)> = sandbox
+            .map(|v| vec![("SCARAB_BUILDKIT_PROCESS_SANDBOX", v)])
+            .unwrap_or_default();
+        let (out, reached) = run(&given);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let case = format!("{sandbox:?} {uid_map:?} {mountinfo:?}: {stderr}");
+        assert_eq!(out.status.code(), Some(0), "{case}");
+        assert!(reached, "{case}");
+        assert_eq!(
+            std::fs::read_to_string(base.join("flags")).unwrap(),
+            want,
+            "{case}"
+        );
+        assert_eq!(stderr.contains("BuildKit runs without it"), warns, "{case}");
+    }
 }
 
 /// The library harness's runner for a context and a dockerfile.
