@@ -266,12 +266,17 @@ exit "${{STUB_EXIT:-0}}"
 /// git-bug dfa1b5f (Scarab): BuildKit runs with its process sandbox only
 /// when Scarab says it made the Pod for it
 /// (`SCARAB_BUILDKIT_PROCESS_SANDBOX=true`) and the container shows a user
-/// namespace of its own and nothing mounted under `/proc`. Every other case
-/// keeps `--oci-worker-no-process-sandbox`, so this file still builds on a
-/// Scarab that does not set the variable, and on a cluster that dropped the
-/// Pod's fields; when Scarab set it, the Step's log says why.
+/// namespace of its own and nothing mounted under `/proc`. A Pod Scarab made
+/// for it that is in the node's user namespace (a cluster that dropped
+/// `hostUsers: false`) fails before BuildKit starts: its `/etc/subuid` would
+/// map node ids into BuildKit. Every other case keeps
+/// `--oci-worker-no-process-sandbox`, so this file still builds on a Scarab
+/// that does not set the variable; when Scarab set it, the Step's log says
+/// why. Only that one flag is dropped.
 #[test]
 fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() {
+    use std::os::unix::fs::PermissionsExt;
+
     const FLAG: &str = "--oci-worker-no-process-sandbox";
     const HOST: &str = "         0          0 4294967295\n";
     const POD: &str = "         0 2147352576      65536\n";
@@ -279,6 +284,8 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
         "22 1 0:21 / /proc rw - proc proc rw\n30 1 0:6 / /sys rw - sysfs sysfs rw\n";
     const MASKED: &str =
         "22 1 0:21 / /proc rw - proc proc rw\n23 22 0:5 /null /proc/kcore rw - devtmpfs udev rw\n";
+    const PROOF: &str = "scarab: BuildKit runs with its process sandbox: \
+         --oci-worker-no-process-sandbox was dropped";
     let (tmp, run) = build_script_harness(false);
     let base = tmp.path().canonicalize().unwrap();
     let write = |name: &str, content: Option<&str>| match content {
@@ -287,33 +294,96 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
             let _ = std::fs::remove_file(base.join(name));
         }
     };
-    for (sandbox, uid_map, mountinfo, want, warns) in [
-        (None, Some(POD), Some(UNMASKED), FLAG, false),
-        (Some("false"), Some(POD), Some(UNMASKED), FLAG, false),
-        (Some("1"), Some(POD), Some(UNMASKED), FLAG, false),
-        (Some("true"), Some(HOST), Some(UNMASKED), FLAG, true),
-        (Some("true"), None, Some(UNMASKED), FLAG, true),
-        (Some("true"), Some(POD), Some(MASKED), FLAG, true),
-        (Some("true"), Some(POD), None, FLAG, true),
-        (Some("true"), Some(POD), Some(UNMASKED), "", false),
+    // (SCARAB_BUILDKIT_PROCESS_SANDBOX, uid_map, mountinfo, the flags
+    // BuildKit gets, a warning, exit code).
+    for (sandbox, uid_map, mountinfo, want, warns, code) in [
+        (None, Some(POD), Some(UNMASKED), Some(FLAG), false, 0),
+        (
+            Some("false"),
+            Some(POD),
+            Some(UNMASKED),
+            Some(FLAG),
+            false,
+            0,
+        ),
+        (Some("1"), Some(POD), Some(UNMASKED), Some(FLAG), false, 0),
+        (
+            Some("false"),
+            Some(HOST),
+            Some(UNMASKED),
+            Some(FLAG),
+            false,
+            0,
+        ),
+        (Some("true"), Some(HOST), Some(UNMASKED), None, false, 2),
+        (Some("true"), None, Some(UNMASKED), Some(FLAG), true, 0),
+        (Some("true"), Some(POD), Some(MASKED), Some(FLAG), true, 0),
+        (Some("true"), Some(POD), None, Some(FLAG), true, 0),
+        (Some("true"), Some(POD), Some(UNMASKED), Some(""), false, 0),
     ] {
         write("uid_map", uid_map);
         write("mountinfo", mountinfo);
         let given: Vec<(&str, &str)> = sandbox
             .map(|v| vec![("SCARAB_BUILDKIT_PROCESS_SANDBOX", v)])
             .unwrap_or_default();
+        let _ = std::fs::remove_file(base.join("flags"));
         let (out, reached) = run(&given);
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let case = format!("{sandbox:?} {uid_map:?} {mountinfo:?}: {stderr}");
-        assert_eq!(out.status.code(), Some(0), "{case}");
-        assert!(reached, "{case}");
+        let case = format!("{sandbox:?} {uid_map:?} {mountinfo:?}: {stdout} {stderr}");
+        assert_eq!(out.status.code(), Some(code), "{case}");
+        assert_eq!(reached, want.is_some(), "{case}");
         assert_eq!(
-            std::fs::read_to_string(base.join("flags")).unwrap(),
+            std::fs::read_to_string(base.join("flags")).ok().as_deref(),
             want,
             "{case}"
         );
         assert_eq!(stderr.contains("BuildKit runs without it"), warns, "{case}");
+        assert_eq!(stdout.contains(PROOF), want == Some(""), "{case}");
+        if code != 0 {
+            assert!(
+                stderr.contains("node's user namespace")
+                    && stderr.contains("scarab.build.processSandbox: false"),
+                "{case}"
+            );
+        }
     }
+
+    // Only the one flag is dropped; BuildKit keeps the others in order.
+    write("uid_map", Some(POD));
+    write("mountinfo", Some(UNMASKED));
+    let (out, reached) = run(&[
+        ("SCARAB_BUILDKIT_PROCESS_SANDBOX", "true"),
+        (
+            "BUILDKITD_FLAGS",
+            "--debug --oci-worker-no-process-sandbox --oci-worker-gc",
+        ),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(reached);
+    assert_eq!(
+        std::fs::read_to_string(base.join("flags")).unwrap(),
+        "--debug --oci-worker-gc"
+    );
+
+    // An awk that is missing (127) or fails (2) cannot tell whether /proc
+    // is masked: the flag stays, and the warning names the exit code.
+    let awk = base.join("bin").join("awk");
+    for exit in [2, 127] {
+        std::fs::write(&awk, format!("#!/bin/sh\nexit {exit}\n")).unwrap();
+        std::fs::set_permissions(&awk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_file(base.join("flags"));
+        let (out, reached) = run(&[("SCARAB_BUILDKIT_PROCESS_SANDBOX", "true")]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert!(reached, "{stderr}");
+        assert_eq!(std::fs::read_to_string(base.join("flags")).unwrap(), FLAG);
+        assert!(
+            stderr.contains("awk could not read") && stderr.contains(&format!("(exit {exit})")),
+            "{stderr}"
+        );
+    }
+    std::fs::remove_file(&awk).unwrap();
 }
 
 /// The library harness's runner for a context and a dockerfile.
