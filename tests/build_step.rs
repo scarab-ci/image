@@ -267,10 +267,12 @@ exit "${{STUB_EXIT:-0}}"
 /// when Scarab says it made the Pod for it
 /// (`SCARAB_BUILDKIT_PROCESS_SANDBOX=true`) and the container shows a user
 /// namespace of its own and nothing mounted under `/proc`. A Pod Scarab made
-/// for it that is in the node's user namespace (a cluster that dropped
+/// for it that is in the initial user namespace (a cluster that dropped
 /// `hostUsers: false`) fails before BuildKit starts: its `/etc/subuid` would
-/// map node ids into BuildKit; the node's map is one line mapping 0 to 0
-/// for 4294967295 ids, however it is spaced. Every other case keeps
+/// map the node's ids into BuildKit; the initial namespace's map is one line
+/// mapping 0 to 0 for 4294967295 ids, however it is spaced. So does one
+/// that cannot tell its user namespace: an unreadable or empty uid map, or
+/// an awk that fails or is missing. Every other case keeps
 /// `--oci-worker-no-process-sandbox`, so this file still builds on a Scarab
 /// that does not set the variable; when Scarab set it, the Step's log says
 /// why. Only that one flag is dropped.
@@ -325,11 +327,13 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
             0,
         ),
         (Some("true"), Some(HOST), Some(UNMASKED), None, false, 2),
-        (Some("true"), None, Some(UNMASKED), Some(FLAG), true, 0),
+        (Some("true"), None, Some(UNMASKED), None, false, 2),
+        (Some("false"), None, Some(UNMASKED), Some(FLAG), false, 0),
+        (None, Some(""), Some(UNMASKED), Some(FLAG), false, 0),
         (Some("true"), Some(POD), Some(MASKED), Some(FLAG), true, 0),
         (Some("true"), Some(POD), None, Some(FLAG), true, 0),
         (Some("true"), Some(POD), Some(UNMASKED), Some(""), false, 0),
-        // The node's map however it is spaced: tabs, trailing blanks, no
+        // The initial namespace's map however it is spaced: tabs, trailing blanks, no
         // final newline, a blank line after it.
         (
             Some("true"),
@@ -363,7 +367,7 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
             false,
             2,
         ),
-        // Not the node's map: a Pod's without a final newline, two lines,
+        // Not the initial namespace's map: a Pod's without a final newline, two lines,
         // a shorter length, another first id.
         (
             Some("true"),
@@ -397,9 +401,9 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
             false,
             0,
         ),
-        // A map with no line: the Step cannot tell, so BuildKit keeps the
-        // flag and the log says why.
-        (Some("true"), Some(""), Some(UNMASKED), Some(FLAG), true, 0),
+        // A map with no line: the Step cannot tell its user namespace, so
+        // it fails as one in the initial namespace does.
+        (Some("true"), Some(""), Some(UNMASKED), None, false, 2),
     ] {
         write("uid_map", uid_map);
         write("mountinfo", mountinfo);
@@ -422,7 +426,7 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
         assert_eq!(stdout.contains(PROOF), want == Some(""), "{case}");
         if code != 0 {
             assert!(
-                stderr.contains("node's user namespace")
+                stderr.contains("initial user namespace")
                     && stderr.contains("scarab.build.processSandbox: false"),
                 "{case}"
             );
@@ -447,8 +451,9 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
     );
 
     // An awk that is missing (127) or fails (2) cannot tell whether the
-    // uid map is the node's, nor whether /proc is masked: the flag stays,
-    // the Step does not fail, and the warning names the exit code.
+    // uid map is the initial namespace's: when Scarab set the variable the
+    // Step fails before BuildKit starts and names the exit code; when it
+    // did not, awk is not run and the flag stays.
     let awk = base.join("bin").join("awk");
     for exit in [2, 127] {
         std::fs::write(&awk, format!("#!/bin/sh\nexit {exit}\n")).unwrap();
@@ -456,18 +461,28 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
         let _ = std::fs::remove_file(base.join("flags"));
         let (out, reached) = run(&[("SCARAB_BUILDKIT_PROCESS_SANDBOX", "true")]);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(0), "{stderr}");
-        assert!(reached, "{stderr}");
-        assert_eq!(std::fs::read_to_string(base.join("flags")).unwrap(), FLAG);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(!reached, "{stderr}");
+        assert!(!base.join("flags").exists(), "{stderr}");
         assert!(
             stderr.contains("cannot tell its user namespace")
-                && stderr.contains(&format!("(awk exit {exit})")),
+                && stderr.contains(&format!("(awk exit {exit})"))
+                && stderr.contains("scarab.build.processSandbox: false"),
             "{stderr}"
         );
+        for given in [&[][..], &[("SCARAB_BUILDKIT_PROCESS_SANDBOX", "false")][..]] {
+            let _ = std::fs::remove_file(base.join("flags"));
+            let (out, reached) = run(given);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{given:?}: {stderr}");
+            assert!(reached, "{given:?}: {stderr}");
+            assert_eq!(std::fs::read_to_string(base.join("flags")).unwrap(), FLAG);
+        }
     }
 
     // An awk that reads the uid map and fails only on mountinfo: the uid
-    // map is not the node's, and the mountinfo check cannot tell.
+    // map is not the initial namespace's, and the mountinfo check cannot
+    // tell, so the flag stays and the log says why.
     let real_awk = ["/usr/bin/awk", "/bin/awk"]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists())
