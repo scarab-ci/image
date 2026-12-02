@@ -409,6 +409,33 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
             "{stderr}"
         );
     }
+
+    // An awk that reads the uid map and fails only on mountinfo: the uid
+    // map is not the node's, and the mountinfo check cannot tell.
+    let real_awk = ["/usr/bin/awk", "/bin/awk"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .expect("an awk on the host");
+    for exit in [2, 127] {
+        std::fs::write(
+            &awk,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *mountinfo*) exit {exit} ;; esac\nexec {real_awk} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&awk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_file(base.join("flags"));
+        let (out, reached) = run(&[("SCARAB_BUILDKIT_PROCESS_SANDBOX", "true")]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert!(reached, "{stderr}");
+        assert_eq!(std::fs::read_to_string(base.join("flags")).unwrap(), FLAG);
+        assert!(
+            stderr.contains("awk could not read") && stderr.contains(&format!("(exit {exit})")),
+            "{stderr}"
+        );
+    }
     std::fs::remove_file(&awk).unwrap();
 }
 
