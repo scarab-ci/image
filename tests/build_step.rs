@@ -269,7 +269,8 @@ exit "${{STUB_EXIT:-0}}"
 /// namespace of its own and nothing mounted under `/proc`. A Pod Scarab made
 /// for it that is in the node's user namespace (a cluster that dropped
 /// `hostUsers: false`) fails before BuildKit starts: its `/etc/subuid` would
-/// map node ids into BuildKit. Every other case keeps
+/// map node ids into BuildKit; the node's map is one line mapping 0 to 0
+/// for 4294967295 ids, however it is spaced. Every other case keeps
 /// `--oci-worker-no-process-sandbox`, so this file still builds on a Scarab
 /// that does not set the variable; when Scarab set it, the Step's log says
 /// why. Only that one flag is dropped.
@@ -280,6 +281,14 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
     const FLAG: &str = "--oci-worker-no-process-sandbox";
     const HOST: &str = "         0          0 4294967295\n";
     const POD: &str = "         0 2147352576      65536\n";
+    const HOST_TABS: &str = "0\t0\t4294967295\n";
+    const HOST_TRAILING: &str = "  0  0  4294967295  \n";
+    const HOST_NO_NEWLINE: &str = "         0          0 4294967295";
+    const HOST_BLANK_LINE: &str = "         0          0 4294967295\n\n";
+    const POD_NO_NEWLINE: &str = "         0 2147352576      65536";
+    const TWO_LINES: &str = "         0       1000          1\n         1     100000      65536\n";
+    const SHORT: &str = "         0          0      65536\n";
+    const SHIFTED: &str = "         1          0 4294967295\n";
     const UNMASKED: &str =
         "22 1 0:21 / /proc rw - proc proc rw\n30 1 0:6 / /sys rw - sysfs sysfs rw\n";
     const MASKED: &str =
@@ -320,6 +329,21 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
         (Some("true"), Some(POD), Some(MASKED), Some(FLAG), true, 0),
         (Some("true"), Some(POD), None, Some(FLAG), true, 0),
         (Some("true"), Some(POD), Some(UNMASKED), Some(""), false, 0),
+        // The node's map however it is spaced: tabs, trailing blanks, no
+        // final newline, a blank line after it.
+        (Some("true"), Some(HOST_TABS), Some(UNMASKED), None, false, 2),
+        (Some("true"), Some(HOST_TRAILING), Some(UNMASKED), None, false, 2),
+        (Some("true"), Some(HOST_NO_NEWLINE), Some(UNMASKED), None, false, 2),
+        (Some("true"), Some(HOST_BLANK_LINE), Some(UNMASKED), None, false, 2),
+        // Not the node's map: a Pod's without a final newline, two lines,
+        // a shorter length, another first id.
+        (Some("true"), Some(POD_NO_NEWLINE), Some(UNMASKED), Some(""), false, 0),
+        (Some("true"), Some(TWO_LINES), Some(UNMASKED), Some(""), false, 0),
+        (Some("true"), Some(SHORT), Some(UNMASKED), Some(""), false, 0),
+        (Some("true"), Some(SHIFTED), Some(UNMASKED), Some(""), false, 0),
+        // A map with no line: the Step cannot tell, so BuildKit keeps the
+        // flag and the log says why.
+        (Some("true"), Some(""), Some(UNMASKED), Some(FLAG), true, 0),
     ] {
         write("uid_map", uid_map);
         write("mountinfo", mountinfo);
@@ -366,8 +390,9 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
         "--debug --oci-worker-gc"
     );
 
-    // An awk that is missing (127) or fails (2) cannot tell whether /proc
-    // is masked: the flag stays, and the warning names the exit code.
+    // An awk that is missing (127) or fails (2) cannot tell whether the
+    // uid map is the node's, nor whether /proc is masked: the flag stays,
+    // the Step does not fail, and the warning names the exit code.
     let awk = base.join("bin").join("awk");
     for exit in [2, 127] {
         std::fs::write(&awk, format!("#!/bin/sh\nexit {exit}\n")).unwrap();
@@ -379,7 +404,8 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
         assert!(reached, "{stderr}");
         assert_eq!(std::fs::read_to_string(base.join("flags")).unwrap(), FLAG);
         assert!(
-            stderr.contains("awk could not read") && stderr.contains(&format!("(exit {exit})")),
+            stderr.contains("cannot tell its user namespace")
+                && stderr.contains(&format!("(awk exit {exit})")),
             "{stderr}"
         );
     }

@@ -532,9 +532,19 @@ steps:
         mountinfo=/proc/self/mountinfo
         if [ "${SCARAB_BUILDKIT_PROCESS_SANDBOX-}" = true ]; then
           why=
-          if [ ! -r "$uid_map" ] || ! read -r u_in u_out u_len < "$uid_map"; then
+          # The node's user namespace maps all of its ids: one line, 0 to 0
+          # for 4294967295 ids, its fields padded with spaces or tabs. awk
+          # exits 0 for that map, 1 for any other, and above 1 when it could
+          # not tell: 2 for a map with no line, 127 when awk is missing.
+          node_ns=0
+          if [ -r "$uid_map" ]; then
+            awk 'NF { n++; if (n == 1 && NF == 3 && $1 == 0 && $2 == 0 && $3 == 4294967295) h = 1 } END { if (!n) exit 2; exit !(h && n == 1) }' "$uid_map" || node_ns=$?
+          fi
+          if [ ! -r "$uid_map" ]; then
             why="it cannot read $uid_map"
-          elif [ "$u_in $u_out $u_len" = "0 0 4294967295" ]; then
+          elif [ "$node_ns" -gt 1 ]; then
+            why="it cannot tell its user namespace from $uid_map (awk exit $node_ns)"
+          elif [ "$node_ns" -eq 0 ]; then
             fail "Scarab made this Step's Pod for BuildKit's process sandbox, but the container is in the node's user namespace (the cluster dropped the Pod's hostUsers: false), so /etc/subuid would map node ids into BuildKit; set the Scarab chart value scarab.build.processSandbox: false on a cluster without user namespaces for Pods"
           elif [ ! -r "$mountinfo" ]; then
             why="it cannot read $mountinfo"
