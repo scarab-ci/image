@@ -452,7 +452,7 @@ fn the_library_compiles_one_build_step_per_platform_and_one_push_step() {
         assert_eq!(ids, want, "{with}");
         for s in &ir.steps {
             let push = s.id == "app/push";
-            assert_eq!(s.registry_auth, push, "{}", s.id);
+            assert_eq!(s.registry_auth.asks(), push, "{}", s.id);
             assert_eq!(
                 s.sandbox(),
                 (!push).then_some(scarab_pipeline::Sandbox::RootlessBuildkit),
@@ -485,6 +485,7 @@ fn the_push_steps_env_names_one_layout_per_build() {
                 params: &Default::default(),
                 declared: &[],
                 results,
+                statuses: &Default::default(),
                 event: &Default::default(),
             },
         )
