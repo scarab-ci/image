@@ -49,17 +49,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.core }}
-      # Points `scarab-pipeline` at the matrix's ref. For the ref Cargo.toml
-      # already names, nothing changes and the committed Cargo.lock is used
-      # as it is (`--locked` below); for another ref, Cargo.lock takes that
-      # ref's commit and nothing else moves.
+      # Before the next step rewrites it: the committed Cargo.lock is the
+      # lock of the committed Cargo.toml.
+      - name: Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      # Points `scarab-pipeline` at the matrix's ref. `cargo add` also locks
+      # that ref's commit in Cargo.lock; no other locked package moves.
       - name: Use scarab-pipeline at ${{ matrix.core }}
         env:
           CORE: ${{ matrix.core }}
         run: |
           cargo add --dev scarab-pipeline \
             --git https://github.com/thulasi-ram/scarab-ci --"${CORE%%=*}" "${CORE#*=}"
-          git diff --quiet Cargo.toml || cargo update -p scarab-pipeline
           git diff --stat
       - run: cargo fmt -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
