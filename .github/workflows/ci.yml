@@ -3,6 +3,11 @@
 # clippy are the same here as on a laptop. The tests need no database and
 # make no network calls; `cargo` fetches the `scarab-pipeline` git
 # dev-dependency.
+#
+# build.yaml declares the Scarab versions it works with (`requires.scarab`).
+# The tests run once per Scarab version in the matrix: the lowest version
+# `requires` allows, and Scarab's `main`. The `range` job fails when the
+# matrix's lowest version is not the lower bound of `requires`.
 name: ci
 
 on:
@@ -18,13 +23,44 @@ permissions:
   contents: read
 
 jobs:
+  range:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check-requires.sh
+
   test:
+    name: test (scarab ${{ matrix.core }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # A Scarab git ref, `tag=<tag>` or `branch=<branch>`. The lowest tag
+        # is the lower bound of build.yaml's `requires` and Cargo.toml's
+        # default (scripts/check-requires.sh checks both).
+        core:
+          - tag=v0.14.0
+          - branch=main
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.core }}
+      # Points `scarab-pipeline` at the matrix's ref. For the ref Cargo.toml
+      # already names, nothing changes and the committed Cargo.lock is used
+      # as it is (`--locked` below); for another ref, Cargo.lock takes that
+      # ref's commit and nothing else moves.
+      - name: Use scarab-pipeline at ${{ matrix.core }}
+        env:
+          CORE: ${{ matrix.core }}
+        run: |
+          cargo add --dev scarab-pipeline \
+            --git https://github.com/thulasi-ram/scarab-ci --"${CORE%%=*}" "${CORE#*=}"
+          git diff --quiet Cargo.toml || cargo update -p scarab-pipeline
+          git diff --stat
       - run: cargo fmt -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-features
