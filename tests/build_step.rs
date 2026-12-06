@@ -106,7 +106,8 @@ fn layout_rel(step: &str) -> String {
 /// `buildctl-daemonless.sh` writes the `BUILDKITD_FLAGS` it was given
 /// (`unset` when none) to `flags`, copies `STUB_METADATA` (a file) to the
 /// path after `--metadata-file`, or links it there when `STUB_META_LINK` is
-/// set, and exits `STUB_EXIT` (0 by default). `BUILDKITD_FLAGS` is the
+/// set, writes `STUB_STDERR` to its stderr when given, and exits
+/// `STUB_EXIT` (0 by default). `BUILDKITD_FLAGS` is the
 /// library's own value and `SCARAB_BUILDKIT_PROCESS_SANDBOX` is unset
 /// unless a case gives them; the script reads `uid_map` and `mountinfo` in
 /// the temp dir in place of `/proc/self/uid_map` and `/proc/self/mountinfo`. With `results`, the
@@ -153,6 +154,7 @@ done
 if [ -n "$meta" ] && [ -n "${{STUB_METADATA-}}" ]; then
   if [ -n "${{STUB_META_LINK-}}" ]; then ln -s "$STUB_METADATA" "$meta"; else cp "$STUB_METADATA" "$meta"; fi
 fi
+[ -z "${{STUB_STDERR-}}" ] || printf '%s\n' "$STUB_STDERR" >&2
 exit "${{STUB_EXIT:-0}}"
 "#,
             record.display(),
@@ -220,6 +222,7 @@ exit "${{STUB_EXIT:-0}}"
             "STUB_METADATA",
             "STUB_META_LINK",
             "STUB_EXIT",
+            "STUB_STDERR",
             "STUB_UNAME",
             "STUB_UNAME_EXIT",
             "SCARAB_BUILDKIT_PROCESS_SANDBOX",
@@ -1354,6 +1357,62 @@ fn the_build_exit_code_passes_through() {
         std::fs::read_to_string(base.join("results/image.json")).unwrap(),
         written
     );
+}
+
+/// git-bug b6c85c3 (Scarab): with BuildKit's process sandbox, ids inside
+/// BuildKit stop at 65534, and a file owned by a higher one fails the
+/// build with BuildKit's bare "lchown …: invalid argument". When Scarab set
+/// `SCARAB_BUILDKIT_PROCESS_SANDBOX=true` and buildctl's output says so, the
+/// Step names the id limit and the chart value. buildctl's own output still
+/// reaches the log, and its exit code is still the Step's. Any other
+/// failure, a build that succeeds, or a Step without the variable gets no
+/// hint.
+#[test]
+fn an_lchown_failure_in_the_process_sandbox_names_the_id_limit() {
+    const LCHOWN: &str = "error: failed to solve: failed to compute cache key: lchown /var/lib/app: invalid argument";
+    const HINT: &str = "uid or gid above 65534, which BuildKit's process sandbox cannot map; to build it, set the Scarab chart value scarab.build.processSandbox: false";
+    let (tmp, run) = build_script_harness(false);
+    let base = tmp.path().canonicalize().unwrap();
+    // A Pod with its own user namespace and nothing masked under /proc.
+    std::fs::write(base.join("uid_map"), "         0 2147352576      65536\n").unwrap();
+    std::fs::write(
+        base.join("mountinfo"),
+        "22 1 0:21 / /proc rw - proc proc rw\n",
+    )
+    .unwrap();
+    // (SCARAB_BUILDKIT_PROCESS_SANDBOX, buildctl's stderr, its exit, a hint).
+    for (sandbox, stderr, exit, hint) in [
+        (Some("true"), LCHOWN, "1", true),
+        (None, LCHOWN, "1", false),
+        (Some("false"), LCHOWN, "1", false),
+        (
+            Some("true"),
+            "error: failed to solve: no such file",
+            "1",
+            false,
+        ),
+        (Some("true"), "lchown: permission denied", "1", false),
+        (Some("true"), LCHOWN, "0", false),
+    ] {
+        let mut given = vec![("STUB_STDERR", stderr), ("STUB_EXIT", exit)];
+        if let Some(v) = sandbox {
+            given.push(("SCARAB_BUILDKIT_PROCESS_SANDBOX", v));
+        }
+        let (out, reached) = run(&given);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let case = format!("{sandbox:?} {stderr:?} exit {exit}: {err}");
+        assert!(reached, "{case}");
+        assert_eq!(
+            out.status.code(),
+            Some(exit.parse::<i32>().unwrap()),
+            "{case}"
+        );
+        assert!(
+            err.contains(stderr),
+            "buildctl's output reaches the log: {case}"
+        );
+        assert_eq!(err.contains(HINT), hint, "{case}");
+    }
 }
 
 /// The config [`write_layout`] puts in a layout: one amd64 image, as the
