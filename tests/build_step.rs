@@ -123,6 +123,23 @@ fn build_script_harness(
     tempfile::TempDir,
     impl Fn(&[(&str, &str)]) -> (std::process::Output, bool),
 ) {
+    let (tmp, command) = build_script_command(results);
+    let record = tmp.path().canonicalize().unwrap().join("called");
+    (tmp, move |given: &[(&str, &str)]| {
+        let out = command(given).output().unwrap();
+        (out, record.exists())
+    })
+}
+
+/// [`build_script_harness`]'s script as a command not yet run, for a case
+/// that signals it. The stub also runs `sleep $STUB_SLEEP` in the
+/// foreground when given, which keeps its stderr open.
+fn build_script_command(
+    results: bool,
+) -> (
+    tempfile::TempDir,
+    impl Fn(&[(&str, &str)]) -> std::process::Command,
+) {
     use std::os::unix::fs::PermissionsExt;
 
     let id = BUILD_STEP.trim_start_matches("image/");
@@ -155,6 +172,7 @@ if [ -n "$meta" ] && [ -n "${{STUB_METADATA-}}" ]; then
   if [ -n "${{STUB_META_LINK-}}" ]; then ln -s "$STUB_METADATA" "$meta"; else cp "$STUB_METADATA" "$meta"; fi
 fi
 [ -z "${{STUB_STDERR-}}" ] || printf '%s\n' "$STUB_STDERR" >&2
+[ -z "${{STUB_SLEEP-}}" ] || sleep "$STUB_SLEEP"
 exit "${{STUB_EXIT:-0}}"
 "#,
             record.display(),
@@ -223,6 +241,7 @@ exit "${{STUB_EXIT:-0}}"
             "STUB_META_LINK",
             "STUB_EXIT",
             "STUB_STDERR",
+            "STUB_SLEEP",
             "STUB_UNAME",
             "STUB_UNAME_EXIT",
             "SCARAB_BUILDKIT_PROCESS_SANDBOX",
@@ -260,8 +279,7 @@ exit "${{STUB_EXIT:-0}}"
                 cmd.env(name, value);
             }
         }
-        let out = cmd.output().unwrap();
-        (out, record.exists())
+        cmd
     };
     (tmp, run)
 }
@@ -1412,6 +1430,52 @@ fn an_lchown_failure_in_the_process_sandbox_names_the_id_limit() {
             "buildctl's output reaches the log: {case}"
         );
         assert_eq!(err.contains(HINT), hint, "{case}");
+    }
+}
+
+/// A stop signal ends the Step once buildctl's wrapper is gone, as before
+/// its stderr was copied: a process the wrapper left behind (here the
+/// stub's `sleep`) still holds the FIFO the copy reads, and the Step does
+/// not wait for it.
+#[test]
+fn a_stopped_build_does_not_wait_for_the_copy_of_its_output() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let (tmp, command) = build_script_command(false);
+    let record = tmp.path().canonicalize().unwrap().join("called");
+    let mut child = command(&[("STUB_SLEEP", "30")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !record.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the stub never ran"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The stub has written its args; give it a moment to reach `sleep`.
+    std::thread::sleep(Duration::from_millis(200));
+    let term = Instant::now();
+    let ok = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "kill");
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success(), "{status:?}");
+            break;
+        }
+        assert!(
+            term.elapsed() < Duration::from_secs(10),
+            "the Step waited for the stub's sleep after the stop signal"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
