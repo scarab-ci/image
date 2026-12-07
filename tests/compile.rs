@@ -8,8 +8,9 @@
 use std::collections::BTreeMap;
 
 use scarab_pipeline::{
-    check_installed_library, compile_with_libraries, render, Facts, InstalledLibrary, Libraries,
-    PipelineError, PipelineIr, Results, Sandbox, StepSpec, Templates,
+    check_installed_library, compile_with_libraries, decide_registry_auth, render, Facts,
+    InstalledLibrary, Libraries, PipelineError, PipelineIr, RegistryAuth, Results, Sandbox,
+    StepSpec, Templates,
 };
 use sha2::{Digest, Sha256};
 
@@ -88,6 +89,7 @@ fn launch(step: &StepSpec, results: serde_json::Value) -> Result<Vec<(String, St
             params: &BTreeMap::new(),
             declared: &[],
             results: &results,
+            statuses: &Default::default(),
             event: event.as_object().unwrap(),
         },
     )
@@ -156,8 +158,9 @@ fn build_instances_differ_only_by_platform() {
     assert!(!BUILD.contains("<<:"), "a merge key in the file");
 }
 
-/// The file installs; exactly the push Step holds `registry_auth`, for
-/// one platform or two, pushed or not; every BuildKit Step (each build
+/// The file installs; exactly the push Step holds `registry_auth`, taken
+/// from `push`, for one platform or two, pushed or not, and Run creation
+/// decides it from `push`; every BuildKit Step (each build
 /// instance) runs in the `rootless-buildkit` sandbox with no credential,
 /// from the pinned rootless BuildKit image; the push Step runs crane, from
 /// a pinned image, as uid 1000 with no sandbox, no secret and no forge
@@ -166,27 +169,45 @@ fn build_instances_differ_only_by_platform() {
 fn only_the_push_step_holds_registry_auth() {
     check_installed_library("scarab-ci::image::build", BUILD, &BTreeMap::new())
         .expect("libs/build.yaml installs");
-    for (with, builds) in [
-        (ONE, vec![NATIVE]),
-        (r#"{ image: "registry.example/app:1" }"#, vec![NATIVE]),
-        (TWO, vec![AMD, ARM]),
+    for (with, builds, push) in [
+        (ONE, vec![NATIVE], true),
+        (
+            r#"{ image: "registry.example/app:1" }"#,
+            vec![NATIVE],
+            false,
+        ),
+        (TWO, vec![AMD, ARM], true),
         (
             r#"{ image: "registry.example/app:1", platforms: "linux/arm64" }"#,
             vec![ARM],
+            false,
         ),
     ] {
         let ir = invoke(with);
         let holding: Vec<&str> = ir
             .steps
             .iter()
-            .filter(|s| s.registry_auth)
+            .filter(|s| s.registry_auth.asks())
             .map(|s| s.id.as_str())
             .collect();
         assert_eq!(holding, ["x/push"], "{with}");
+        assert_eq!(
+            step(&ir, "x/push").registry_auth,
+            RegistryAuth::Input("${{ inputs.push }}".into()),
+            "{with}"
+        );
+        let mut decided = ir.clone();
+        let off = decide_registry_auth(&mut decided, &BTreeMap::new());
+        assert_eq!(
+            step(&decided, "x/push").registry_auth,
+            RegistryAuth::Fixed(push),
+            "{with}"
+        );
+        assert_eq!(off.is_empty(), push, "{with}");
         for id in &builds {
             let s = step(&ir, id);
             assert_eq!(s.sandbox(), Some(Sandbox::RootlessBuildkit), "{with} {id}");
-            assert!(!s.registry_auth, "{with} {id}");
+            assert!(!s.registry_auth.asks(), "{with} {id}");
             assert!(s.from_installed_library(), "{with} {id}");
             assert!(
                 s.image.starts_with("moby/buildkit:rootless@sha256:"),
