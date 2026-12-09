@@ -293,10 +293,12 @@ exit "${{STUB_EXIT:-0}}"
 /// map the node's ids into BuildKit; the initial namespace's map is one line
 /// mapping 0 to 0 for 4294967295 ids, however it is spaced. So does one
 /// that cannot tell its user namespace: an unreadable or empty uid map, or
-/// an awk that fails or is missing. Every other case keeps
-/// `--oci-worker-no-process-sandbox`, so this file still builds on a Scarab
-/// that does not set the variable; when Scarab set it, the Step's log says
-/// why. Only that one flag is dropped.
+/// an awk that fails or is missing. So does one that finds part of `/proc`
+/// masked or cannot read its mounts: in a Pod Scarab made for the sandbox
+/// BuildKit never runs without it. Without the variable (or with another
+/// value) the Step keeps `--oci-worker-no-process-sandbox`, so this file
+/// still builds on a Scarab that does not set it. Only that one flag is
+/// dropped.
 #[test]
 fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() {
     use std::os::unix::fs::PermissionsExt;
@@ -327,8 +329,9 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
         }
     };
     // (SCARAB_BUILDKIT_PROCESS_SANDBOX, uid_map, mountinfo, the flags
-    // BuildKit gets, a warning, exit code).
-    for (sandbox, uid_map, mountinfo, want, warns, code) in [
+    // BuildKit gets, refused for a masked /proc or unreadable mounts rather
+    // than the user namespace, exit code).
+    for (sandbox, uid_map, mountinfo, want, masked, code) in [
         (None, Some(POD), Some(UNMASKED), Some(FLAG), false, 0),
         (
             Some("false"),
@@ -351,8 +354,8 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
         (Some("true"), None, Some(UNMASKED), None, false, 2),
         (Some("false"), None, Some(UNMASKED), Some(FLAG), false, 0),
         (None, Some(""), Some(UNMASKED), Some(FLAG), false, 0),
-        (Some("true"), Some(POD), Some(MASKED), Some(FLAG), true, 0),
-        (Some("true"), Some(POD), None, Some(FLAG), true, 0),
+        (Some("true"), Some(POD), Some(MASKED), None, true, 2),
+        (Some("true"), Some(POD), None, None, true, 2),
         (Some("true"), Some(POD), Some(UNMASKED), Some(""), false, 0),
         // The initial namespace's map however it is spaced: tabs, trailing blanks, no
         // final newline, a blank line after it.
@@ -443,12 +446,16 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
             want,
             "{case}"
         );
-        assert_eq!(stderr.contains("BuildKit runs without it"), warns, "{case}");
+        assert!(!stderr.contains("BuildKit runs without it"), "{case}");
         assert_eq!(stdout.contains(PROOF), want == Some(""), "{case}");
         if code != 0 {
+            let why = if masked {
+                "so BuildKit cannot run with its process sandbox"
+            } else {
+                "initial user namespace"
+            };
             assert!(
-                stderr.contains("initial user namespace")
-                    && stderr.contains("scarab.build.processSandbox: false"),
+                stderr.contains(why) && stderr.contains("scarab.build.processSandbox: false"),
                 "{case}"
             );
         }
@@ -503,7 +510,7 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
 
     // An awk that reads the uid map and fails only on mountinfo: the uid
     // map is not the initial namespace's, and the mountinfo check cannot
-    // tell, so the flag stays and the log says why.
+    // tell, so the Step fails before BuildKit starts and says why.
     let real_awk = ["/usr/bin/awk", "/bin/awk"]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists())
@@ -520,15 +527,55 @@ fn the_process_sandbox_is_used_only_in_a_user_namespace_with_an_unmasked_proc() 
         let _ = std::fs::remove_file(base.join("flags"));
         let (out, reached) = run(&[("SCARAB_BUILDKIT_PROCESS_SANDBOX", "true")]);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(0), "{stderr}");
-        assert!(reached, "{stderr}");
-        assert_eq!(std::fs::read_to_string(base.join("flags")).unwrap(), FLAG);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(!reached, "{stderr}");
+        assert!(!base.join("flags").exists(), "{stderr}");
         assert!(
-            stderr.contains("awk could not read") && stderr.contains(&format!("(exit {exit})")),
+            stderr.contains("awk could not read")
+                && stderr.contains(&format!("(exit {exit})"))
+                && stderr.contains("scarab.build.processSandbox: false"),
             "{stderr}"
         );
     }
     std::fs::remove_file(&awk).unwrap();
+}
+
+/// A build that ran with BuildKit's process sandbox and succeeded writes the
+/// result `process_sandbox`, `{"confirmed":true}`, so Scarab can tell the
+/// library confirmed it. A build without the sandbox, or one that failed,
+/// writes none.
+#[test]
+fn a_sandboxed_build_confirms_the_process_sandbox() {
+    const POD: &str = "         0 2147352576      65536\n";
+    const UNMASKED: &str = "22 1 0:21 / /proc rw - proc proc rw\n";
+    let (tmp, run) = build_script_harness(true);
+    let base = tmp.path().canonicalize().unwrap();
+    std::fs::write(base.join("uid_map"), POD).unwrap();
+    std::fs::write(base.join("mountinfo"), UNMASKED).unwrap();
+    let confirmation = base.join("results").join("process_sandbox.json");
+    // (SCARAB_BUILDKIT_PROCESS_SANDBOX, the build's exit, confirmed).
+    for (sandbox, exit, confirmed) in [
+        (Some("true"), "0", true),
+        (Some("true"), "1", false),
+        (Some("false"), "0", false),
+        (None, "0", false),
+    ] {
+        let _ = std::fs::remove_file(&confirmation);
+        let mut given = vec![("STUB_EXIT", exit)];
+        if let Some(v) = sandbox {
+            given.push(("SCARAB_BUILDKIT_PROCESS_SANDBOX", v));
+        }
+        let (out, reached) = run(&given);
+        let case = format!("{sandbox:?} exit {exit}: {out:?}");
+        assert!(reached, "{case}");
+        assert_eq!(out.status.code(), Some(exit.parse().unwrap()), "{case}");
+        let written = std::fs::read_to_string(&confirmation).ok();
+        if confirmed {
+            assert_eq!(written.as_deref(), Some("{\"confirmed\":true}\n"), "{case}");
+        } else {
+            assert_eq!(written, None, "{case}");
+        }
+    }
 }
 
 /// The library harness's runner for a context and a dockerfile.
