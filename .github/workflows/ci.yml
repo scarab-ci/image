@@ -41,7 +41,7 @@ jobs:
         # is the lower bound of build.yaml's `requires` and Cargo.toml's
         # default (scripts/check-requires.sh checks both).
         core:
-          - tag=v0.14.0
+          - tag=v0.18.0
           - branch=main
     steps:
       - uses: actions/checkout@v4
