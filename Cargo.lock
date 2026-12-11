@@ -593,8 +593,8 @@ dependencies = [
 
 [[package]]
 name = "scarab-pipeline"
-version = "0.14.0"
-source = "git+https://github.com/thulasi-ram/scarab-ci?tag=v0.14.0#6c5e75aac0170762149b20876986286431dc5460"
+version = "0.18.0"
+source = "git+https://github.com/thulasi-ram/scarab-ci?tag=v0.18.0#376954079abb353f138c3e9115be5994b46f8a8a"
 dependencies = [
  "cel",
  "chrono",

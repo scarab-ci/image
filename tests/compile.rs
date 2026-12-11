@@ -210,7 +210,8 @@ fn only_the_push_step_holds_registry_auth() {
             assert!(!s.registry_auth.asks(), "{with} {id}");
             assert!(s.from_installed_library(), "{with} {id}");
             assert!(
-                s.image.starts_with("moby/buildkit:rootless@sha256:"),
+                s.image
+                    .starts_with("moby/buildkit:v0.35.2-rootless@sha256:"),
                 "{}",
                 s.image
             );
