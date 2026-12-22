@@ -8,9 +8,9 @@
 use std::collections::BTreeMap;
 
 use scarab_pipeline::{
-    check_installed_library, compile_with_libraries, decide_registry_auth, render, Facts,
-    InstalledLibrary, Libraries, OriginKind, PipelineError, PipelineIr, RegistryAuth, Results,
-    Sandbox, StepSpec, Templates,
+    check_installed_library, compile_with_libraries, decide_library_identities,
+    decide_registry_auth, render, Facts, InstalledLibrary, Libraries, OriginKind, PipelineError,
+    PipelineIr, RegistryAuth, Results, Sandbox, StepSpec, Templates,
 };
 use sha2::{Digest, Sha256};
 
@@ -19,13 +19,23 @@ const BUILD: &str = include_str!("../build.yaml");
 const AMD64: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const ARM64: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 
+/// The build library installed, with `ecr-push` chosen for `registry`.
 fn libraries() -> Libraries {
+    libraries_with(&[("registry", "ecr-push")])
+}
+
+/// The build library installed, with the cloud identities the org chose.
+fn libraries_with(chosen: &[(&str, &str)]) -> Libraries {
     Libraries {
         installed: BTreeMap::from([(
             "scarab-ci::image::build".to_string(),
             InstalledLibrary {
                 content: BUILD.to_string(),
                 source: "github.com/scarab-ci/image//build.yaml@1111111111111111111111111111111111111111".to_string(),
+                cloud_identities: chosen
+                    .iter()
+                    .map(|(entry, identity)| (entry.to_string(), identity.to_string()))
+                    .collect(),
             },
         )]),
         ..Default::default()
@@ -162,9 +172,9 @@ fn build_instances_differ_only_by_platform() {
 /// from `push`, for one platform or two, pushed or not, and Run creation
 /// decides it from `push`; every BuildKit Step (each build
 /// instance) runs in the `rootless-buildkit` sandbox with no credential,
-/// from the pinned rootless BuildKit image; the push Step runs crane, from
-/// a pinned image, as uid 1000 with no sandbox, no secret and no forge
-/// token, and no input reaches any command.
+/// from the pinned rootless BuildKit image; the push Step runs the push
+/// image, pinned to a published build, as uid 1000 with no sandbox, no secret
+/// and no forge token, and no input reaches any command.
 #[test]
 fn only_the_push_step_holds_registry_auth() {
     check_installed_library("scarab-ci::image::build", BUILD, &BTreeMap::new())
@@ -230,9 +240,9 @@ fn only_the_push_step_holds_registry_auth() {
             "{with}"
         );
         assert!(
-            s.image
-                .starts_with("gcr.io/go-containerregistry/crane:debug@sha256:"),
-            "{}",
+            s.image.starts_with("ghcr.io/scarab-ci/image-push:sha-")
+                && s.image.contains("@sha256:"),
+            "{}: pin a published build with scripts/pin-push-image.sh",
             s.image
         );
         for s in &ir.steps {
@@ -243,6 +253,37 @@ fn only_the_push_step_holds_registry_auth() {
             );
         }
         assert_eq!(ir.steps.len(), builds.len() + 1, "{with}: no other Step");
+    }
+}
+
+/// The cloud identity the org chose for `registry` reaches the push Step
+/// alone, and only when Run creation decides `push: true`: with `false` the
+/// Step has no identity, so no Environment's approval holds it, and nothing
+/// tells its script that it has one. With none chosen, the Step compiles
+/// without it.
+#[test]
+fn only_a_push_asks_for_the_registry_identity() {
+    const VARIABLE: &str = "SCARAB_LIBRARY_IDENTITY_REGISTRY";
+    for (with, chosen, want) in [
+        (ONE, &[("registry", "ecr-push")][..], Some("ecr-push")),
+        (TWO, &[("registry", "ecr-push")][..], Some("ecr-push")),
+        (
+            r#"{ image: "registry.example/app:1" }"#,
+            &[("registry", "ecr-push")][..],
+            None,
+        ),
+        (ONE, &[][..], None),
+    ] {
+        let mut ir = compile_with_libraries(&invoke_yaml("", with), &libraries_with(chosen))
+            .unwrap_or_else(|e| panic!("{with}: {e:?}"));
+        decide_library_identities(&mut ir, &BTreeMap::new());
+        for s in &ir.steps {
+            let want = want.filter(|_| s.id == "x/push");
+            let names: Vec<&str> = s.identities.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(names, Vec::from_iter(want), "{with} {}", s.id);
+            let told = s.env.iter().find(|(k, _)| k == VARIABLE);
+            assert_eq!(told.map(|(_, v)| v.as_str()), want, "{with} {}", s.id);
+        }
     }
 }
 

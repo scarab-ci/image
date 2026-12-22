@@ -3,7 +3,8 @@
 //! `crane` on `PATH` that records each call. The Step holds the registry
 //! credential, so what it refuses matters: a layout in the workspace that is
 //! not exactly what a build wrote (issue #218), two images of one platform,
-//! `--insecure` beside a registry login, a manifest, config or `index.json`
+//! `--insecure` beside a registry login, an ECR push with a login other than
+//! the cloud identity's, a manifest, config or `index.json`
 //! that grep and crane's Go JSON decoder would read differently (git-bug
 //! 23a29ab), and a push with no results to check the digests against
 //! (#219). Every check runs before the first registry write. One layout is
@@ -34,6 +35,9 @@ const PUSH_ENV: [&str; 7] = [
     "SCARAB_PUSH_INSECURE",
 ];
 const REPO: &str = "registry.example/app";
+/// Set by Scarab when the push Step has the org's cloud identity.
+const IDENTITY: &str = "SCARAB_LIBRARY_IDENTITY_REGISTRY";
+const ECR: &str = "123456789012.dkr.ecr.eu-west-1.amazonaws.com";
 
 /// A JSON backslash-u escape of the code point `hex4`, written with the
 /// backslash as a char so no editor or tool reads the escape on the way.
@@ -164,6 +168,7 @@ fn compile(with: &str) -> scarab_pipeline::PipelineIr {
                 scarab_pipeline::InstalledLibrary {
                     content: BUILD.to_string(),
                     source: "github.com/scarab-ci/image//build.yaml@1".into(),
+                    cloud_identities: Default::default(),
                 },
             )]),
             ..Default::default()
@@ -226,7 +231,7 @@ impl Harness {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
-        for d in ["bin", "results", "registry", "workspace"] {
+        for d in ["bin", "results", "registry", "workspace", "tmp"] {
             std::fs::create_dir(base.join(d)).unwrap();
         }
         // A registry login, for the cases that give DOCKER_CONFIG.
@@ -240,6 +245,8 @@ impl Harness {
             &stub,
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$CRANE_LOG"
+printf '%s\n' "${DOCKER_CONFIG-none}" >> "$CRANE_LOGIN"
+[ ! -f "${DOCKER_CONFIG-}/config.json" ] || { cat "$DOCKER_CONFIG/config.json"; echo; } >> "$CRANE_LOGIN"
 case "$1" in
   index)
     [ -z "${CRANE_INDEX_FAIL-}" ] || { echo "MANIFEST_INVALID: $*" >&2; exit 1; }
@@ -258,6 +265,25 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The ECR helper: `get` prints the login of the host on its stdin.
+        // With ECR_FAIL it fails as Amazon's does: the cause is in its log.
+        let helper = base.join("bin/docker-credential-ecr-login");
+        std::fs::write(
+            &helper,
+            r#"#!/bin/sh
+[ "$*" = get ] || exit 99
+printf '%s %s %s\n' "$(cat)" "$AWS_REGION" "$AWS_ECR_DISABLE_CACHE" >> "$HELPER_LOG"
+[ -z "${ECR_FAIL-}" ] || {
+  mkdir -p "$AWS_ECR_CACHE_DIR/log"
+  printf 'level=debug msg="skipped"\nlevel=error msg="%s"\n' "$ECR_FAIL" > "$AWS_ECR_CACHE_DIR/log/ecr-login.log"
+  echo "credentials not found in native keychain"
+  exit 1
+}
+echo '{"ServerURL":"","Username":"AWS","Secret":"ecr-password"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = script(&base.join("workspace"), &base.join("results"));
         Harness {
             _tmp: tmp,
@@ -333,6 +359,8 @@ esac
         let log = self.base.join("called");
         let _ = std::fs::remove_file(&log);
         let _ = std::fs::remove_file(self.saw_path());
+        let _ = std::fs::remove_file(self.base.join("login"));
+        let _ = std::fs::remove_file(self.base.join("helper"));
         let _ = std::fs::remove_file(self.base.join("results/push.json"));
         let path = format!(
             "{}:{}",
@@ -346,6 +374,9 @@ esac
             .env("PATH", path)
             .env("CRANE_LOG", &log)
             .env("CRANE_SAW", self.saw_path())
+            .env("CRANE_LOGIN", self.base.join("login"))
+            .env("HELPER_LOG", self.base.join("helper"))
+            .env("TMPDIR", self.base.join("tmp"))
             .env("CRANE_DIGEST", PUSHED)
             .env("SCARAB_PUSH", "true")
             .env("SCARAB_PUSH_IMAGE", "registry.example/app:1")
@@ -360,6 +391,9 @@ esac
             "SCARAB_PUSH_ARCH_TAGS",
             "SCARAB_PUSH_LAYOUT_COUNT",
             "SCARAB_STEP",
+            "AWS_REGION",
+            "ECR_FAIL",
+            IDENTITY,
         ] {
             cmd.env_remove(name);
         }
@@ -394,6 +428,27 @@ esac
 
     fn saw_path(&self) -> PathBuf {
         self.base.join("saw")
+    }
+
+    /// What crane found at its first call: `DOCKER_CONFIG` (`none` when it
+    /// is not set), then the config.json there.
+    fn login(&self) -> (String, String) {
+        let text = std::fs::read_to_string(self.base.join("login")).unwrap_or_default();
+        let mut lines = text.lines().map(str::to_string);
+        (
+            lines.next().unwrap_or_default(),
+            lines.next().unwrap_or_default(),
+        )
+    }
+
+    /// The ECR helper's calls: the host, the region, and whether its cache
+    /// is off.
+    fn helper(&self) -> Vec<String> {
+        std::fs::read_to_string(self.base.join("helper"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
     }
 
     /// The `index.json`s crane was asked to push, one after another.
@@ -925,6 +980,152 @@ fn insecure_reaches_every_crane_call_and_is_refused_beside_a_login() {
             "{count}: {:?}",
             ran.calls
         );
+    }
+}
+
+/// With the org's cloud identity, a push to a private ECR registry gives
+/// crane a config that names the ECR helper for that host and nothing else,
+/// whether or not Scarab mounted a REGISTRY_AUTH, and the helper asks the
+/// host's own region.
+#[test]
+fn an_ecr_push_with_the_identity_logs_in_with_it_alone() {
+    for (host, region) in [
+        (ECR, "eu-west-1"),
+        (
+            "123456789012.dkr.ecr.cn-north-1.amazonaws.com.cn",
+            "cn-north-1",
+        ),
+    ] {
+        for mounted in [false, true] {
+            let h = Harness::new();
+            let l = h.layout("app/build[arch=native]", AMD64);
+            let registry = h.base.join("registry").display().to_string();
+            let config = if mounted { registry.as_str() } else { UNSET };
+            let ran = h.ran(&[
+                ("SCARAB_PUSH_LAYOUTS", &l.line()),
+                ("SCARAB_PUSH_IMAGE", &format!("{host}/team/app:1")),
+                ("DOCKER_CONFIG", config),
+                ("AWS_REGION", "us-east-1"),
+                (IDENTITY, "ecr-push"),
+            ]);
+            assert_eq!(ran.code, Some(0), "{host} {mounted}: {}", ran.stderr);
+            let (dir, login) = h.login();
+            assert!(
+                Path::new(&dir).starts_with(h.base.join("tmp")),
+                "{host} {mounted}: {dir}"
+            );
+            assert_eq!(
+                login,
+                format!(r#"{{"credHelpers":{{"{host}":"ecr-login"}}}}"#)
+            );
+            assert_eq!(h.helper(), [format!("{host} {region} true")]);
+            assert!(
+                !ran.stdout.contains("ecr-password") && !ran.stderr.contains("ecr-password"),
+                "the login is in the Step's log"
+            );
+        }
+    }
+}
+
+/// Without the identity an ECR push, and with it a push to any other host,
+/// keep the login Scarab or a placement profile gave the Step, and the ECR
+/// helper is not asked. Kills: an ECR login offered to a host that only looks
+/// like ECR; a REGISTRY_AUTH that stops working once an org chooses an
+/// identity.
+#[test]
+fn any_other_push_keeps_the_login_it_was_given() {
+    for (host, identity) in [
+        (ECR, UNSET),
+        (ECR, ""),
+        ("registry.example", "ecr-push"),
+        ("public.ecr.aws", "ecr-push"),
+        (
+            "123456789012.dkr.ecr-fips.us-east-1.amazonaws.com",
+            "ecr-push",
+        ),
+        (
+            "123456789012.dkr.ecr.eu-west-1.amazonaws.com.example",
+            "ecr-push",
+        ),
+        ("x.123456789012.dkr.ecr.eu-west-1.amazonaws.com", "ecr-push"),
+    ] {
+        let h = Harness::new();
+        let l = h.layout("app/build[arch=native]", AMD64);
+        let registry = h.base.join("registry").display().to_string();
+        let ran = h.ran(&[
+            ("SCARAB_PUSH_LAYOUTS", &l.line()),
+            ("SCARAB_PUSH_IMAGE", &format!("{host}/app:1")),
+            ("DOCKER_CONFIG", &registry),
+            (IDENTITY, identity),
+        ]);
+        assert_eq!(ran.code, Some(0), "{host} {identity:?}: {}", ran.stderr);
+        assert_eq!(h.login(), (registry, "{}".to_string()), "{host}");
+        assert!(h.helper().is_empty(), "{host} {identity:?}");
+    }
+}
+
+/// ECR gives no login: the Step fails (exit 1) before its first registry
+/// write, naming the identity, with the errors of the helper's log and no
+/// other line of it. crane would push with no login and ECR's answer would
+/// not say why.
+#[test]
+fn an_ecr_push_that_gets_no_login_fails_before_any_write() {
+    let h = Harness::new();
+    let l = h.layout("app/build[arch=native]", AMD64);
+    let ran = h.ran(&[
+        ("SCARAB_PUSH_LAYOUTS", &l.line()),
+        ("SCARAB_PUSH_IMAGE", &format!("{ECR}/app:1")),
+        ("ECR_FAIL", "AccessDeniedException"),
+        (IDENTITY, "ecr-push"),
+    ]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert!(ran.calls.is_empty(), "crane ran: {:?}", ran.calls);
+    assert_eq!(
+        ran.stderr.trim_end(),
+        format!(
+            "scarab: not pushed: Amazon ECR gave the cloud identity ecr-push no login for {ECR}\n\
+             level=error msg=\"AccessDeniedException\""
+        )
+    );
+    assert!(h.result().is_none());
+    assert!(h.build_dir_kept());
+}
+
+/// The identity's login counts as one: `insecure` beside it is refused
+/// (exit 2) before ECR is asked. With `push: false`, and for a fork's Run,
+/// the Step does nothing whether or not it has the identity.
+#[test]
+fn an_ecr_identity_is_not_used_with_insecure_or_without_a_push() {
+    let h = Harness::new();
+    let l = h.layout("app/build[arch=native]", AMD64);
+    let image = format!("{ECR}/app:1");
+    for (given, identity, code) in [
+        (("SCARAB_PUSH_INSECURE", "true"), "ecr-push", 2),
+        (("SCARAB_PUSH", "false"), "ecr-push", 0),
+        (("SCARAB_PUSH", "false"), UNSET, 0),
+        (("SCARAB_FORK_PR", "true"), "ecr-push", 0),
+    ] {
+        let ran = h.ran(&[
+            ("SCARAB_PUSH_LAYOUTS", &l.line()),
+            ("SCARAB_PUSH_IMAGE", &image),
+            (IDENTITY, identity),
+            given,
+        ]);
+        assert_eq!(ran.code, Some(code), "{given:?}: {}", ran.stderr);
+        if code == 2 {
+            assert!(
+                ran.stderr
+                    .contains("insecure is refused when the step holds a registry login"),
+                "{}",
+                ran.stderr
+            );
+        }
+        assert!(
+            ran.calls.is_empty(),
+            "{given:?}: crane ran: {:?}",
+            ran.calls
+        );
+        assert!(h.helper().is_empty(), "{given:?}");
     }
 }
 
