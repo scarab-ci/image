@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use scarab_pipeline::{
     check_installed_library, compile_with_libraries, decide_registry_auth, render, Facts,
-    InstalledLibrary, Libraries, PipelineError, PipelineIr, RegistryAuth, Results, Sandbox,
-    StepSpec, Templates,
+    InstalledLibrary, Libraries, OriginKind, PipelineError, PipelineIr, RegistryAuth, Results,
+    Sandbox, StepSpec, Templates,
 };
 use sha2::{Digest, Sha256};
 
@@ -208,7 +208,11 @@ fn only_the_push_step_holds_registry_auth() {
             let s = step(&ir, id);
             assert_eq!(s.sandbox(), Some(Sandbox::RootlessBuildkit), "{with} {id}");
             assert!(!s.registry_auth.asks(), "{with} {id}");
-            assert!(s.from_installed_library(), "{with} {id}");
+            assert_eq!(
+                s.origin.last().map(|link| link.kind),
+                Some(OriginKind::Library),
+                "{with} {id}"
+            );
             assert!(
                 s.image
                     .starts_with("moby/buildkit:v0.35.2-rootless@sha256:"),
