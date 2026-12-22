@@ -18,6 +18,24 @@ An org admin installs a library from its git source at a full commit, such as
 the build sandbox, and with the registry credential before a Run may push.
 Library trust is per source.
 
+## The push image
+
+`push/` is the image `build.yaml`'s push Step runs: crane and a busybox shell
+from [go-containerregistry](https://github.com/google/go-containerregistry), and
+Amazon's
+[ECR credential helper](https://github.com/awslabs/amazon-ecr-credential-helper),
+built from a pinned commit. Each push to `main` publishes
+`ghcr.io/scarab-ci/image-push` for linux/amd64 and linux/arm64, tagged
+`sha-<commit>` and `edge`.
+
+`build.yaml` pins the image by digest. A commit cannot pin the image built from
+it, so a change to `push/` lands first, and then a second commit pins the
+published build:
+
+```sh
+scripts/pin-push-image.sh sha-<commit>
+```
+
 ## Develop
 
 ```sh
