@@ -52,6 +52,10 @@ The choice is a name, looked up for each Run. To let each repository push to its
 own ECR repository only, define `ecr-push` in each Project, each with its own
 role, and choose `ecr-push` once.
 
+The name resolves to the most specific scope that defines it. An `ecr-push` at
+Org scope is what every Project without its own gets, so define none there
+unless its role may push for every Project.
+
 - When the push Step has the identity, it is the only login it uses for a host
   `<account>.dkr.ecr.<region>.amazonaws.com`. FIPS hosts, `public.ecr.aws` and
   every other registry use the `REGISTRY_AUTH` secret or the forge's login.
