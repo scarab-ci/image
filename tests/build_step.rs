@@ -59,6 +59,7 @@ fn build_library_step(id: &str) -> scarab_pipeline::StepSpec {
                 scarab_pipeline::InstalledLibrary {
                     content: lib.to_string(),
                     source: "github.com/scarab-ci/image//build.yaml@1".into(),
+                    cloud_identities: Default::default(),
                 },
             )]),
             ..Default::default()
