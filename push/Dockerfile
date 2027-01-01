@@ -15,7 +15,7 @@
 #
 #   docker build -t image-push push
 
-FROM golang:1.26.12-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS helper
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS helper
 # v0.13.0. The repository vendors its dependencies, so the build fetches none.
 ADD https://github.com/awslabs/amazon-ecr-credential-helper.git#9740915f670dbec943182038382331c2a3164e89 /src
 WORKDIR /src/ecr-login
