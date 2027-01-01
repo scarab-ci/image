@@ -1,0 +1,42 @@
+# Keeps the pins current: the commit SHAs in .github/workflows, the image
+# digests in push/Dockerfile, each with the version beside it, and the crates of the
+# tests. A release is proposed once it is 14 days old.
+#
+# Not read by Dependabot: the image digests in build.yaml (scripts/pin-push-image.sh for the push image)
+# and the tools in scripts/sec/tools.sh.
+# The ECR helper's commit in push/Dockerfile is changed by hand too.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+  - package-ecosystem: docker
+    directory: /push
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: build
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    ignore:
+      # The lowest Scarab version build.yaml works with (scripts/check-requires.sh).
+      - dependency-name: scarab-pipeline
+    groups:
+      crates:
+        patterns: ["*"]
+    commit-message:
+      prefix: test
