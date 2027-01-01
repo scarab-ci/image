@@ -94,6 +94,63 @@ published build:
 scripts/pin-push-image.sh sha-<commit>
 ```
 
+The build is signed before it gets the tag `edge`, so wait for the `image` run
+of that commit.
+
+## Verify a release
+
+Each release's `build.yaml` pins its image by digest, and main built and signed that
+image with [cosign](https://docs.sigstore.dev/cosign/). The checks below show
+which workflow built it, from which commit, and what is in it. They do not say
+that it has no bugs.
+
+Releases up to `v0.4.0` pin an image with no signature, and the checks fail on
+it (the image of `v0.4.0` has a build
+provenance).
+
+There is no public key to fetch. The signature's certificate names the workflow
+file and the branch it ran on, and GitHub vouches for both:
+
+| | |
+|---|---|
+| Identity | `https://github.com/scarab-ci/image/.github/workflows/image.yml@refs/heads/main` |
+| Issuer | `https://token.actions.githubusercontent.com` |
+
+The identity names main for a release too, because the image is built before
+the commit that pins it. A version tag of the image, such as
+`ghcr.io/scarab-ci/image-push:X.Y.Z`, is that same image.
+
+`build.yaml` names the image as `image-push:sha-<commit>@sha256:<digest>`. Take both from the file you
+install, and use cosign 3.1.7 or later:
+
+```sh
+COMMIT=...              # the 40 characters after sha-
+DIGEST=sha256:...
+
+cosign verify "ghcr.io/scarab-ci/image-push@$DIGEST" \
+  --certificate-identity https://github.com/scarab-ci/image/.github/workflows/image.yml@refs/heads/main \
+  --certificate-github-workflow-sha "$COMMIT" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The build provenance and the SBOMs, one for each platform, need the
+[GitHub CLI](https://cli.github.com/), signed in:
+
+```sh
+gh attestation verify "oci://ghcr.io/scarab-ci/image-push@$DIGEST" \
+  --repo scarab-ci/image \
+  --cert-identity https://github.com/scarab-ci/image/.github/workflows/image.yml@refs/heads/main
+```
+
+Add `--predicate-type https://cyclonedx.org/bom` to check the SBOMs instead, and
+`--format json` to get their text.
+
+The build Steps run BuildKit's own image, `moby/buildkit`, which `build.yaml`
+pins by digest too. We do not build or sign it.
+
+A release is scanned for known CVEs before its version tag is set, and the newest
+release every Monday (`.github/workflows/image-scan.yml`).
+
 ## Develop
 
 ```sh
@@ -120,8 +177,14 @@ lower bound, change all three and run `cargo update -p scarab-pipeline`.
 1. If `push/` changed, pin its published build first ("The push image", above).
    The tests fail while `build.yaml` pins no published build.
 2. Write the version's section in `CHANGELOG.md`.
-3. When `main` is green, tag it `v<version>`, and make the section the text of a
-   GitHub Release. An org installs the file at the tag or its commit.
-4. In Scarab's repository, run
+3. On `main`, run `scripts/check-pinned-image.sh`. It checks that main signed the
+   push image `build.yaml` pins, that `push/` has not changed since, and that the
+   image has no critical CVE with a fix.
+4. When `main` is green, tag it `v<version>`. The tag's `image` run repeats the
+   check, and then tags the image with the version and `latest`.
+5. When that run is green, make the changelog section the text of a GitHub
+   Release. An org installs the file at the tag or its commit, whether the run is
+   green or not.
+6. In Scarab's repository, run
    `scripts/pin_libraries.sh <source commit> <image commit>` to move the copies
    its tests use.
