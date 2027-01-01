@@ -3,6 +3,13 @@
 Each section is the text of that version's GitHub Release. Earlier versions are on the
 [releases page](https://github.com/scarab-ci/image/releases).
 
+## Unreleased
+
+### Changed
+
+- The push Step runs a signed build of `ghcr.io/scarab-ci/image-push`, with a build provenance and an SBOM for each
+  platform. "Verify a release" in the README has the commands. What the Step does has not changed.
+
 ## 0.4.0
 
 Install `github.com/scarab-ci/image//build.yaml` at `v0.4.0`. It needs Scarab 0.26.0 on every
